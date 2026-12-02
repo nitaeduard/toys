@@ -3,7 +3,15 @@ import AppKit
 /// The whole simulation: falling flakes, falling clumps and the piles on every surface.
 @MainActor
 final class World {
-    var desktop = CGRect.zero
+    /// Bounding box of all screens. When it changes (screens added or removed), flakes
+    /// left outside it start again inside, and `update` adjusts the number of flakes.
+    var desktop = CGRect.zero {
+        didSet {
+            guard desktop != oldValue else { return }
+            let keep = desktop.insetBy(dx: -20, dy: -20)
+            flakes = flakes.map { keep.contains($0.p) ? $0 : newFlake(anywhere: true) }
+        }
+    }
     var flakes: [Flake] = []
     var clumps: [Clump] = []
     var piles: [String: Pile] = [:]
@@ -32,7 +40,6 @@ final class World {
     private var refreshCount = 0
     /// Widget window frame → visible card frame, read via Accessibility.
     var widgetCards: [(window: CGRect, card: CGRect)] = []
-    var flakeCount = 350
     private var t: CGFloat = 0
     private var wind: CGFloat = 0
     private var bundleIDs: [Int: String] = [:]
@@ -383,7 +390,12 @@ final class World {
         t += dt
         wind = sin(t * 0.13) * 12 + sin(t * 0.37) * 5
 
-        if flakes.isEmpty { flakes = (0..<flakeCount).map { _ in newFlake(anywhere: true) } }
+        let target = flakeCount(forDesktop: desktop.size)   // same density on any screens
+        if flakes.count < target {
+            flakes += (flakes.count..<target).map { _ in newFlake(anywhere: true) }
+        } else if flakes.count > target {
+            flakes.removeLast(flakes.count - target)
+        }
 
         for i in flakes.indices {
             var f = flakes[i]
