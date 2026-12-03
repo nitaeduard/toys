@@ -82,7 +82,7 @@ struct SettingsView: View {
             Section {
                 Toggle(isOn: v.thaw) {
                     Text("Thaw during the day")
-                    Text("Piles sink slowly, overhanging snow and icicles drip, icicles get shorter.")
+                    Text("Icicles drip and get shorter, and snowmen slowly melt. The snow on top stays.")
                 }
                 Toggle("Lighter snow by day, heavier at night", isOn: v.dayNightSnowfall)
                 Picker("Daytime", selection: v.daytime) {

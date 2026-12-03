@@ -4,7 +4,7 @@
 // How it works:
 //  * One transparent, click-through, borderless overlay window per screen,
 //    floating above normal windows on every Space.
-//  * CGWindowListCopyWindowInfo (polled 10x/s) gives the frame and z-order of
+//  * CGWindowListCopyWindowInfo (polled 5x/s) gives the frame and z-order of
 //    app windows and desktop widgets. Reading bounds needs no permission.
 //  * The Dock and desktop icons are not windows; their frames come from the
 //    Accessibility API (needs the Accessibility permission, polled 2x/s).

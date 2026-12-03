@@ -268,6 +268,9 @@ final class SnowView: NSView {
     /// Columns drawn beyond each side of a tile so the cut-off shapes (and their
     /// shadows) stay outside it; a run's outline at a column only depends on its neighbours.
     private static let tileOverlap = 4
+    /// Snow landing on a tile redraws it at most this often (seconds); taking snow
+    /// off (`Pile.markUrgent`) or something moving in front redraws at once.
+    private static let landingRedrawInterval: CFTimeInterval = 0.125
 
     /// The pile data a tile was drawn from.
     private struct TileSnapshot: Equatable {
@@ -283,11 +286,13 @@ final class SnowView: NSView {
     private struct Tile {
         let layer: TileLayer
         var snapshot: TileSnapshot?
+        var drawnAt: CFTimeInterval = -.infinity
     }
     private struct CachedPile {
         weak var pile: Pile?
         var snowVersion: Int
         var visibilityVersion: Int
+        var urgentVersion: Int
         var tiles: [Tile]
     }
     private var pileLayers: [String: CachedPile] = [:]
@@ -436,17 +441,19 @@ final class SnowView: NSView {
 
     private func renderPiles(area: CGRect, screen: CGRect) {
         var seen = Set<String>()
+        let now = CACurrentMediaTime()
         for key in world.order {
             guard let pile = world.piles[key], pile.frame.intersects(area) else { continue }
             seen.insert(key)
             var cached: CachedPile
             if let c = pileLayers[key], c.pile === pile {
-                if c.snowVersion == pile.snowVersion, c.visibilityVersion == pile.visibilityVersion { continue }
+                if c.snowVersion == pile.snowVersion, c.visibilityVersion == pile.visibilityVersion,
+                   c.urgentVersion == pile.urgentVersion { continue }
                 cached = c
             } else {
                 pileLayers[key]?.tiles.forEach { $0.layer.removeFromSuperlayer() }
                 let count = (pile.h.count + Self.tileColumns - 1) / Self.tileColumns
-                cached = CachedPile(pile: pile, snowVersion: -1, visibilityVersion: -1, tiles: (0..<count).map { _ in
+                cached = CachedPile(pile: pile, snowVersion: -1, visibilityVersion: -1, urgentVersion: -1, tiles: (0..<count).map { _ in
                     let l = TileLayer()
                     l.contentsScale = scale
                     l.isHidden = true
@@ -454,9 +461,18 @@ final class SnowView: NSView {
                     return Tile(layer: l, snapshot: nil)
                 })
             }
-            cached.snowVersion = pile.snowVersion
+            // Only new snow on top: batch it. Otherwise redraw what changed now.
+            let batch = cached.visibilityVersion == pile.visibilityVersion && cached.urgentVersion == pile.urgentVersion
+            let icicles = pile.icicles()
+            var waiting = false
+            for t in cached.tiles.indices {
+                if batch, now - cached.tiles[t].drawnAt < Self.landingRedrawInterval { waiting = true; continue }
+                renderTile(&cached.tiles[t], index: t, of: pile, icicles: icicles, screen: screen, now: now)
+            }
+            // A tile still waiting keeps the pile marked as changed, so it's looked at again next frame.
+            cached.snowVersion = waiting ? -1 : pile.snowVersion
             cached.visibilityVersion = pile.visibilityVersion
-            for t in cached.tiles.indices { renderTile(&cached.tiles[t], index: t, of: pile, screen: screen) }
+            cached.urgentVersion = pile.urgentVersion
             pileLayers[key] = cached
         }
         for (key, c) in pileLayers where !seen.contains(key) {
@@ -466,13 +482,15 @@ final class SnowView: NSView {
     }
 
     /// Redraws one tile of a pile if the columns it shows have changed.
-    private func renderTile(_ tile: inout Tile, index t: Int, of pile: Pile, screen: CGRect) {
+    private func renderTile(_ tile: inout Tile, index t: Int, of pile: Pile, icicles allIcicles: [Icicle],
+                            screen: CGRect, now: CFTimeInterval) {
         let n = pile.h.count
         let cols = (t * Self.tileColumns)..<min(n, (t + 1) * Self.tileColumns)
         let ext = max(0, cols.lowerBound - Self.tileOverlap)..<min(n, cols.upperBound + Self.tileOverlap)
-        let snapshot = TileSnapshot(pile, ext, icicles: pile.icicles())
+        let snapshot = TileSnapshot(pile, ext, icicles: allIcicles)
         guard snapshot != tile.snapshot else { return }
         tile.snapshot = snapshot
+        tile.drawnAt = now
         let layer = tile.layer
 
         let snow = pilePath(pile, columns: ext)

@@ -10,11 +10,9 @@ struct DayWindow: Equatable, Sendable {
     var end: Double
 }
 
-/// Melting speed of loose snow at the warmest time of day, points per second
-/// (about 1 pt a minute: a full window pile is gone in a quarter of an hour).
+/// How fast things melt at the warmest time of day, points per second (icicles
+/// lose about half their length in 8 minutes; snowmen shrink a little faster).
 let peakThawRate: CGFloat = 1.2 / 60
-/// Ice melts this much slower than loose snow.
-let iceThawFactor: CGFloat = 0.35
 
 /// Hours since local midnight.
 func localHour(of date: Date, in timeZone: TimeZone) -> Double {

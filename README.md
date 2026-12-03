@@ -17,8 +17,8 @@ A menu-bar app (❄︎) that makes it snow over your desktop. Snow falls over ev
   - a penguin that belly-slides across, then waddles back
   - a kid with a snowblower that blows the snow high into the air
   - a reindeer that kicks the snow aside as it trots across
-  - a snowman builder who rolls the snow into a ball and leaves a snowman behind. A screen keeps up to two snowmen. They stay until you clear the snow, and they melt in the thaw.
-- **Thaw:** during the day, piles sink slowly, the snow hanging over window edges and the icicles drip, and icicles get shorter. Ice melts slower than loose snow. Optionally, it snows less by day and more at night.
+  - a snowman builder who rolls the snow into a ball and leaves a snowman behind. A screen keeps up to two snowmen. They stay until you clear the snow, and they slowly melt in the thaw.
+- **Thaw:** during the day, icicles drip and get shorter, and snowmen slowly melt. The snow on window tops, the Dock and the ground stays. Optionally, it snows less by day and more at night.
 - **Battery-friendly:** the animation pauses while the screens sleep, the Mac is locked, you switch to another user, or Low Power Mode is on, and optionally whenever the Mac runs on battery.
 
 ### Menu
@@ -41,7 +41,7 @@ Changes take effect right away and are kept across launches. **Restore Defaults*
 | Shake snow off a window when it comes to the front | On | When off, bringing a window to the front leaves its snow where it is. Moving, resizing, closing, minimising and hiding still drop it |
 | Ice and icicles | On | When off, no ice or icicles form, and any that are there go |
 | Freezes | Middle | How soon snow starts packing into ice and how fast icicles grow, from 4× slower to 4× faster |
-| Thaw during the day | On | Melting is strongest in the middle of the day: about 1 pt of loose snow a minute, so a full window pile is gone in a quarter of an hour. Nothing melts at night |
+| Thaw during the day | On | Icicles drip and get shorter, losing about half their length in 8 minutes in the middle of the day, and snowmen slowly melt. The snow itself stays. Nothing melts at night |
 | Lighter snow by day, heavier at night | Off | About 0.6× the chosen amount by day and 1.3× at night, easing in and out around the start and end of the day |
 | Daytime | Fixed hours, 08:00–18:00 | Used by the two settings above. **Sunrise to sunset** asks once for your location and then uses the real sunrise and sunset times for your location. Until it has your location, or if you don't allow it, it uses the fixed hours |
 | Snow helpers | All on, come on their own | Which helpers can come, and whether they come by themselves when the ground snow gets deep. When they don't, they only come from the menu |
@@ -76,7 +76,7 @@ Requires **Xcode 27**. The project uses Xcode 27's new project format (`Toys.xco
 
 ### Tests
 
-The `SnowfallTests` target uses Swift Testing. It covers the snow model: pile shapes and capacity, sliding and draping, catching falling snow, and which parts of a pile are hidden behind surfaces in front. It also covers the settings (defaults, clamping, storage), the snow amount, ice speed, the thaw, helper picking, and the day cycle (daylight, warmth, and sunrise and sunset against published times). The model sources are compiled straight into the test bundle, so the tests don't launch the app.
+The `SnowfallTests` target uses Swift Testing. It covers the snow model: pile shapes and capacity, sliding and draping, catching falling snow, and which parts of a pile are hidden behind surfaces in front. It also covers the settings (defaults, clamping, storage), the snow amount, ice speed, the icicle thaw, helper picking, and the day cycle (daylight, warmth, and sunrise and sunset against published times). The model sources are compiled straight into the test bundle, so the tests don't launch the app.
 
 ```bash
 DEVELOPER_DIR=/path/to/Xcode27.app/Contents/Developer xcodebuild -project Toys.xcodeproj -scheme SnowfallTests -destination 'platform=macOS' test
@@ -88,7 +88,7 @@ DEVELOPER_DIR=/path/to/Xcode27.app/Contents/Developer xcodebuild -project Toys.x
 Snowfall/            the menu-bar app
   main.swift           app entry point
   AppDelegate.swift    menu, overlay windows per screen, frame loop, polling, pausing, applying settings
-  World.swift          the simulation: flakes, falling clumps, cascades, ground, thaw, window tracking
+  World.swift          the simulation: flakes, falling clumps, cascades, ground, drips, window tracking
   Helpers.swift        the snow helpers and snowmen
   SnowView.swift       rendering: cached pile tiles, flake/clump/drop and elf sprites, helper layers
   HelperSprites.swift  drawings of the other helpers, snowmen, the snowball and water drops
@@ -97,7 +97,7 @@ Snowfall/            the menu-bar app
   AXScanner.swift      Dock, desktop icon and widget frames via Accessibility
   IconShapes.swift     measures the outline of each desktop icon or thumbnail
 SnowfallModel/       snow model shared by the app and the tests
-  Pile.swift           surfaces and their snow height maps, ice and thaw
+  Pile.swift           surfaces and their snow height maps, ice, icicles and their thaw
   FlakeDensity.swift   how many flakes for the screens' area and the snow amount
   SnowSettings.swift   the settings as plain values: defaults, clamping, storage; the helpers
   DayCycle.swift       daytime, warmth for the thaw, day/night snowfall, sunrise and sunset
@@ -110,11 +110,11 @@ Scripts/             build-snowfall.sh
 ### How Snowfall works
 
 - Each screen gets a transparent, click-through, borderless overlay window. It floats above normal windows on every Space.
-- Window frames and their front-to-back order come from `CGWindowListCopyWindowInfo`, checked 10 times a second.
+- Window frames and their front-to-back order come from `CGWindowListCopyWindowInfo`, checked 5 times a second.
 - Dock, desktop icon and widget frames come from the Accessibility API on a background queue.
 - Every surface gets a pile: a height map of snow along its top edge, one column per 3 points. Columns hidden behind something in front aren't drawn and can't catch snow.
-- Frames are driven by the display link. Piles are drawn into cached tiles that only redraw when their snow changes. Flakes, falling clumps, drops, the helpers and snowmen are pre-rendered sprites.
-- Settings are applied once when they change, never read per frame. The time of day is checked every 30 seconds. The thaw runs with the ice, every 2 seconds, and takes snow off in 0.5 pt steps, so piles redraw rarely.
+- Frames are driven by the display link. Piles are drawn into cached tiles that only redraw when their snow changes. Newly landed snow is batched, so a tile redraws at most 8 times a second; snow knocked off or covered by a window shows at once. Flakes, falling clumps, drops, the helpers and snowmen are pre-rendered sprites.
+- Settings are applied once when they change, never read per frame. The time of day is checked every 30 seconds. The thaw runs with the ice, every 2 seconds, and only touches icicles, so it rarely causes a redraw.
 
 ## Debugging
 

@@ -58,7 +58,7 @@ final class World {
     private var amountMultiplier: CGFloat = 1
     /// Heavier snow at night, lighter by day (1 when that setting is off).
     var snowfallFactor: CGFloat = 1
-    /// How fast loose snow melts right now, points per second (0 at night or with the thaw off).
+    /// How fast icicles and snowmen melt right now, points per second (0 at night or with the thaw off).
     var thawRate: CGFloat = 0
     private(set) var iceRate: IceRate? = .normal
     private var shakeOnFocus = true
@@ -239,7 +239,7 @@ final class World {
     ///    Space switch → keep the snow for when it returns, minimised → snow falls.
     private func handleVanished(_ keys: [String], now: CFTimeInterval) {
         refreshCount += 1
-        if !keys.isEmpty || (refreshCount % 50 == 0 && !stashed.isEmpty) {
+        if !keys.isEmpty || (refreshCount % 25 == 0 && !stashed.isEmpty) {   // every 5 s
             let all = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
             let existing = Set(all.compactMap { $0[kCGWindowNumber as String] as? Int })
             func exists(_ key: String) -> Bool { Int(key.dropFirst()).map(existing.contains) ?? false }
@@ -299,6 +299,7 @@ final class World {
             }
             if columns != nil { pile.h[b] = 0; pile.drape[b] = 0; pile.ice[b] = 0 }
         }
+        if columns != nil { pile.markUrgent() }
         if clumps.count > 8000 { clumps.removeFirst(clumps.count - 8000) }
     }
 
@@ -343,6 +344,7 @@ final class World {
             pile.drape[b] = 0
             pile.breakAt[b] = Pile.randomBreak(pile.maxDrape)
         }
+        pile.markUrgent()
     }
 
     func clearSnow() {
@@ -351,6 +353,7 @@ final class World {
             pile.drape = pile.drape.map { _ in 0 }
             pile.ice = pile.ice.map { _ in 0 }
             pile.clearIcicles()
+            pile.markUrgent()
         }
         clumps.removeAll()
         snowmen.removeAll()

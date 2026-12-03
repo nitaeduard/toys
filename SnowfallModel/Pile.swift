@@ -93,9 +93,6 @@ final class Pile {
     private(set) var age: [CGFloat]
     /// Exact ice depth; `ice` follows it in coarse steps.
     private var iceExact: [CGFloat]
-    /// Snow melted by the thaw but not yet taken off `h`/`drape` (taken in 0.5 pt steps).
-    private var meltDebt: [CGFloat]
-    private var drapeMeltDebt: [CGFloat]
     /// Melt water collected on the left (0) and right (1) sides.
     private(set) var water: [CGFloat] = [0, 0]
     /// Length of the longest icicle at the left (0) and right (1) top corner, in 0.5 pt steps.
@@ -110,6 +107,11 @@ final class Pile {
     private(set) var snowVersion = 0
     /// Bumped whenever `visible` or `drapeVisible` change.
     private(set) var visibilityVersion = 0
+    /// Bumped by `markUrgent` when snow was taken off in a way that must show at once
+    /// (shaken off, broken off, cleared). Snow landing can wait for a batched redraw.
+    private(set) var urgentVersion = 0
+
+    func markUrgent() { urgentVersion &+= 1 }
     /// What `updateVisibility` last computed from, to skip identical recomputations.
     private var visibilityInput: (front: [CGRect], snowVersion: Int)?
 
@@ -157,8 +159,6 @@ final class Pile {
         ice = Array(repeating: 0, count: n)
         age = Array(repeating: 0, count: n)
         iceExact = Array(repeating: 0, count: n)
-        meltDebt = Array(repeating: 0, count: n)
-        drapeMeltDebt = Array(repeating: 0, count: n)
         cornerRadius = r
         icicleLayout = (0..<2).map { _ in
             [(CGFloat(2), CGFloat(1)), (7, 0.6), (12, 0.35)].map { dx, scale in
@@ -256,38 +256,11 @@ final class Pile {
 
     // MARK: Thaw
 
-    /// Melts the snow by `dt` seconds at `rate` points per second (loose snow; ice
-    /// melts slower). The overhanging drape melts faster and icicles shorten.
-    /// Changes are made in 0.5 pt steps so the renderer redraws rarely.
+    /// The daytime thaw, `dt` seconds at `rate` (points per second at full warmth is
+    /// `peakThawRate`): only the icicles melt. They lose water, so they get shorter
+    /// in 0.5 pt steps and go once they're under a point. The snow on top stays.
     func thaw(dt: CGFloat, rate: CGFloat) {
         guard rate > 0, dt > 0 else { return }
-        var newH = h, newDrape = drape
-        for i in h.indices {
-            if h[i] > 0 {
-                let loose = h[i] - min(iceExact[i], h[i])
-                meltDebt[i] += (loose > 0.25 ? rate : rate * iceThawFactor) * dt
-                if meltDebt[i] >= 0.5 {
-                    let step = (meltDebt[i] * 2).rounded(.down) / 2
-                    meltDebt[i] -= step
-                    newH[i] = newH[i] - step < 0.3 ? 0 : newH[i] - step
-                    iceExact[i] = min(iceExact[i], newH[i])
-                }
-            } else {
-                meltDebt[i] = 0
-            }
-            if drape[i] > 0 {
-                drapeMeltDebt[i] += rate * 1.5 * dt
-                if drapeMeltDebt[i] >= 0.5 {
-                    let step = (drapeMeltDebt[i] * 2).rounded(.down) / 2
-                    drapeMeltDebt[i] -= step
-                    newDrape[i] = newDrape[i] - step < 0.5 ? 0 : newDrape[i] - step
-                }
-            } else {
-                drapeMeltDebt[i] = 0
-            }
-        }
-        if newH != h { h = newH }
-        if newDrape != drape { drape = newDrape }
         // Icicles lose water: at the peak rate, about half their length in 8 minutes.
         for side in 0..<2 where water[side] > 0 {
             water[side] *= exp(-dt * rate * 0.15)
@@ -299,13 +272,9 @@ final class Pile {
         }
     }
 
-    /// Where melt water drips from, global coords: the tips of the snow hanging over
-    /// the front (every few columns) and of the icicles.
+    /// Where melt water drips from, global coords: the tips of the icicles.
     func dripSpots() -> [CGPoint] {
         var spots: [CGPoint] = []
-        for i in stride(from: 0, to: h.count, by: 4) where drapeVisible[i] && drape[i] > 1.5 {
-            spots.append(CGPoint(x: frame.minX + (CGFloat(i) + 0.5) * bucketW, y: frame.minY + base[i] + drape[i]))
-        }
         for ic in icicles() where drapeVisible[ic.column] {
             spots.append(CGPoint(x: ic.x + ic.width * 0.1, y: ic.top + ic.length))
         }

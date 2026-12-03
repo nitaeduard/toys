@@ -247,10 +247,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Window list and Accessibility polling, 10x/s each.
+    /// Window list polling 5x/s (snow reacts to a moved window within 0.2 s), and
+    /// Accessibility polling 10x/s.
     func startPolling() {
         guard pollTimer == nil else { return }
-        let poll = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let poll = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.world.refreshSurfaces() }
         }
         let ax = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
