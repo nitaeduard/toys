@@ -48,7 +48,7 @@ enum Sprites {
     }
     /// Room around a shape for its shadow.
     static let margin: CGFloat = 4.5
-    private static var cache: [Int: Sprite] = [:]
+    static var cache: [Int: Sprite] = [:]
 
     /// Flake sprite for radius `r`, drawn at angle 0. Radii are bucketed in 0.2 pt
     /// steps; draw it scaled by `r / sprite.radius` (at most a few percent).
@@ -129,22 +129,23 @@ enum Sprites {
         return s
     }
 
-    /// The elf, facing right, in two walking poses. `rect` is in local points
-    /// (y down) with the feet at the origin.
-    struct ElfSprite {
+    /// A character (or prop) image. `rect` is in local points (y down) with the
+    /// feet at the origin.
+    struct CharacterSprite {
         let image: CGImage
         let rect: CGRect
     }
-    private static var elfCache: [Int: ElfSprite] = [:]
+    static var characterCache: [Int: CharacterSprite] = [:]
 
     static func clearCache() {
         cache.removeAll()
-        elfCache.removeAll()
+        characterCache.removeAll()
     }
 
-    static func elf(pose: Int, scale: CGFloat) -> ElfSprite {
-        let key = pose * 16 + Int(scale * 4)
-        if let s = elfCache[key] { return s }
+    /// The elf, facing right, in two walking poses.
+    static func elf(pose: Int, scale: CGFloat) -> CharacterSprite {
+        let key = (pose % 2) * 16 + Int(scale * 4)
+        if let s = characterCache[key] { return s }
         let rect = CGRect(x: -20, y: -56, width: 52, height: 60)
         let ctx = makeContext(for: rect, scale: scale)!
         func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: 1) }
@@ -163,7 +164,7 @@ enum Sprites {
         }
 
         // Legs and boots, swinging with the pose.
-        let swing: CGFloat = pose == 0 ? 3.5 : -3.5
+        let swing: CGFloat = pose % 2 == 0 ? 3.5 : -3.5
         for (hip, foot) in [(CGFloat(-2.5), -2.5 - swing), (2.5, 2.5 + swing)] {
             line(CGPoint(x: hip, y: -12), CGPoint(x: foot, y: -2.5), darkGreen, 3.4)
             ctx.setFillColor(brown)
@@ -198,8 +199,8 @@ enum Sprites {
         ctx.fillPath()
         circle(CGPoint(x: -15, y: -52), 2.8, white)
 
-        let s = ElfSprite(image: ctx.makeImage()!, rect: rect)
-        elfCache[key] = s
+        let s = CharacterSprite(image: ctx.makeImage()!, rect: rect)
+        characterCache[key] = s
         return s
     }
 }
@@ -245,7 +246,7 @@ final class TileLayer: CALayer {
 }
 
 /// One overlay per screen. Layer-hosting: piles are tiles drawn by Core Animation,
-/// each redrawn only when its columns change; flakes, falling clumps and elves are
+/// each redrawn only when its columns change; flakes, falling clumps, helpers and snowmen are
 /// sprite layers moved every frame.
 final class SnowView: NSView {
     let world: World
@@ -259,14 +260,17 @@ final class SnowView: NSView {
     /// a huge pile falls).
     private static let maxClumpLayers = 2500
     private let flakeRoot = CALayer()
-    private let elfRoot = CALayer()
-    private var elfLayers: [CALayer] = []
+    private let helperRoot = CALayer()
+    private var helperLayers: [CALayer] = []
 
     /// Columns per pile tile (192 pt). A landing flake only redraws its tile.
     private static let tileColumns = 64
     /// Columns drawn beyond each side of a tile so the cut-off shapes (and their
     /// shadows) stay outside it; a run's outline at a column only depends on its neighbours.
     private static let tileOverlap = 4
+    /// Snow landing on a tile redraws it at most this often (seconds); taking snow
+    /// off (`Pile.markUrgent`) or something moving in front redraws at once.
+    private static let landingRedrawInterval: CFTimeInterval = 0.125
 
     /// The pile data a tile was drawn from.
     private struct TileSnapshot: Equatable {
@@ -282,11 +286,13 @@ final class SnowView: NSView {
     private struct Tile {
         let layer: TileLayer
         var snapshot: TileSnapshot?
+        var drawnAt: CFTimeInterval = -.infinity
     }
     private struct CachedPile {
         weak var pile: Pile?
         var snowVersion: Int
         var visibilityVersion: Int
+        var urgentVersion: Int
         var tiles: [Tile]
     }
     private var pileLayers: [String: CachedPile] = [:]
@@ -306,7 +312,7 @@ final class SnowView: NSView {
         let root = CALayer()
         layer = root            // set before wantsLayer: a layer-hosting view
         wantsLayer = true
-        for l in [pileRoot, clumpLayer, elfRoot, flakeRoot] {
+        for l in [pileRoot, clumpLayer, helperRoot, flakeRoot] {
             l.frame = bounds
             l.contentsScale = scale
             root.addSublayer(l)
@@ -333,7 +339,7 @@ final class SnowView: NSView {
         let area = screen.insetBy(dx: -10, dy: -30)
         renderPiles(area: area, screen: screen)
         renderClumps(area: area, screen: screen)
-        renderElves(screen: screen)
+        renderHelpers(screen: screen)
         renderFlakes(area: area)
         CATransaction.commit()
     }
@@ -435,17 +441,19 @@ final class SnowView: NSView {
 
     private func renderPiles(area: CGRect, screen: CGRect) {
         var seen = Set<String>()
+        let now = CACurrentMediaTime()
         for key in world.order {
             guard let pile = world.piles[key], pile.frame.intersects(area) else { continue }
             seen.insert(key)
             var cached: CachedPile
             if let c = pileLayers[key], c.pile === pile {
-                if c.snowVersion == pile.snowVersion, c.visibilityVersion == pile.visibilityVersion { continue }
+                if c.snowVersion == pile.snowVersion, c.visibilityVersion == pile.visibilityVersion,
+                   c.urgentVersion == pile.urgentVersion { continue }
                 cached = c
             } else {
                 pileLayers[key]?.tiles.forEach { $0.layer.removeFromSuperlayer() }
                 let count = (pile.h.count + Self.tileColumns - 1) / Self.tileColumns
-                cached = CachedPile(pile: pile, snowVersion: -1, visibilityVersion: -1, tiles: (0..<count).map { _ in
+                cached = CachedPile(pile: pile, snowVersion: -1, visibilityVersion: -1, urgentVersion: -1, tiles: (0..<count).map { _ in
                     let l = TileLayer()
                     l.contentsScale = scale
                     l.isHidden = true
@@ -453,9 +461,18 @@ final class SnowView: NSView {
                     return Tile(layer: l, snapshot: nil)
                 })
             }
-            cached.snowVersion = pile.snowVersion
+            // Only new snow on top: batch it. Otherwise redraw what changed now.
+            let batch = cached.visibilityVersion == pile.visibilityVersion && cached.urgentVersion == pile.urgentVersion
+            let icicles = pile.icicles()
+            var waiting = false
+            for t in cached.tiles.indices {
+                if batch, now - cached.tiles[t].drawnAt < Self.landingRedrawInterval { waiting = true; continue }
+                renderTile(&cached.tiles[t], index: t, of: pile, icicles: icicles, screen: screen, now: now)
+            }
+            // A tile still waiting keeps the pile marked as changed, so it's looked at again next frame.
+            cached.snowVersion = waiting ? -1 : pile.snowVersion
             cached.visibilityVersion = pile.visibilityVersion
-            for t in cached.tiles.indices { renderTile(&cached.tiles[t], index: t, of: pile, screen: screen) }
+            cached.urgentVersion = pile.urgentVersion
             pileLayers[key] = cached
         }
         for (key, c) in pileLayers where !seen.contains(key) {
@@ -465,13 +482,15 @@ final class SnowView: NSView {
     }
 
     /// Redraws one tile of a pile if the columns it shows have changed.
-    private func renderTile(_ tile: inout Tile, index t: Int, of pile: Pile, screen: CGRect) {
+    private func renderTile(_ tile: inout Tile, index t: Int, of pile: Pile, icicles allIcicles: [Icicle],
+                            screen: CGRect, now: CFTimeInterval) {
         let n = pile.h.count
         let cols = (t * Self.tileColumns)..<min(n, (t + 1) * Self.tileColumns)
         let ext = max(0, cols.lowerBound - Self.tileOverlap)..<min(n, cols.upperBound + Self.tileOverlap)
-        let snapshot = TileSnapshot(pile, ext, icicles: pile.icicles())
+        let snapshot = TileSnapshot(pile, ext, icicles: allIcicles)
         guard snapshot != tile.snapshot else { return }
         tile.snapshot = snapshot
+        tile.drawnAt = now
         let layer = tile.layer
 
         let snow = pilePath(pile, columns: ext)
@@ -519,7 +538,8 @@ final class SnowView: NSView {
                 clumpLayers.append((l, nil))
             }
             let l = clumpLayers[used].layer
-            let s = c.ice ? Sprites.shard(r: c.r, scale: scale) : Sprites.clump(r: c.r, scale: scale)
+            let s = c.water ? Sprites.drop(r: c.r, scale: scale)
+                : c.ice ? Sprites.shard(r: c.r, scale: scale) : Sprites.clump(r: c.r, scale: scale)
             if clumpLayers[used].spriteKey != s.key {
                 clumpLayers[used].spriteKey = s.key
                 l.contents = s.image
@@ -536,33 +556,60 @@ final class SnowView: NSView {
         }
     }
 
-    // MARK: Elves
+    // MARK: Helpers
 
-    private func renderElves(screen: CGRect) {
+    /// Snowmen, then the helpers with their snowball or mound: one sprite layer each, from a pool.
+    private func renderHelpers(screen: CGRect) {
         var used = 0
-        for e in world.elves {
-            guard let ground = world.piles[e.ground]?.frame, ground.intersects(screen.insetBy(dx: 0, dy: -2)) else { continue }
-            if used == elfLayers.count {
+        let near = screen.insetBy(dx: -60, dy: -2)
+        func place(_ s: Sprites.CharacterSprite, x: CGFloat, groundY: CGFloat, lift: CGFloat = 0,
+                   sx: CGFloat = 1, sy: CGFloat = 1, rotation: CGFloat = 0) {
+            if used == helperLayers.count {
                 let l = newLayer()
-                elfRoot.addSublayer(l)
-                elfLayers.append(l)
+                helperRoot.addSublayer(l)
+                helperLayers.append(l)
             }
-            let l = elfLayers[used]
+            let l = helperLayers[used]
             used += 1
-            let pose = Int(e.phase) % 2
-            let s = Sprites.elf(pose: pose, scale: scale)
             if l.contents as! CGImage? !== s.image {
                 l.contents = s.image
                 l.bounds = CGRect(origin: .zero, size: s.rect.size)
                 // Feet (local origin) as the anchor; the layer space is y-up.
                 l.anchorPoint = CGPoint(x: -s.rect.minX / s.rect.width, y: s.rect.maxY / s.rect.height)
             }
-            l.isHidden = false
-            let bob: CGFloat = pose == 0 ? 0 : 1
-            l.position = CGPoint(x: e.x - origin.x, y: bounds.height - (ground.minY - origin.y) + bob)
-            l.setAffineTransform(CGAffineTransform(scaleX: e.dir, y: 1))
+            if l.isHidden { l.isHidden = false }
+            l.position = CGPoint(x: x - origin.x, y: bounds.height - (groundY - origin.y) + lift)
+            l.setAffineTransform(CGAffineTransform(scaleX: sx, y: sy).rotated(by: rotation))
         }
-        for l in elfLayers[used...] where !l.isHidden { l.isHidden = true; l.contents = nil }
+
+        for s in world.snowmen {
+            guard let pile = world.piles[s.ground], pile.frame.intersects(near) else { continue }
+            let col = min(pile.h.count - 1, max(0, Int((s.x - pile.frame.minX) / bucketW)))
+            guard pile.visible[col] else { continue }   // a window in front of it
+            place(Sprites.snowman(scale: scale), x: s.x, groundY: pile.frame.minY,
+                  sx: s.size, sy: s.size, rotation: -s.lean)
+        }
+        for v in world.helpers {
+            guard let ground = world.piles[v.ground]?.frame, ground.intersects(near) else { continue }
+            let walk = Int(v.phase) % 2
+            let pose: Int
+            switch (v.kind, v.stage) {
+            case (.penguin, .clearing), (.snowmanBuilder, .building): pose = 2
+            default: pose = walk
+            }
+            let bob: CGFloat = pose == 2 || v.kind == .snowplough ? 0 : CGFloat(walk)
+            place(Sprites.helper(v.kind, pose: pose, scale: scale), x: v.x, groundY: ground.minY, lift: bob, sx: v.dir)
+            if v.kind == .snowplough, v.load > 0 {
+                let r = HelperVisit.moundRadius(v.load)
+                place(Sprites.snowball(scale: scale), x: v.x + v.dir * (v.kind.reach + r * 0.7), groundY: ground.minY,
+                      sx: r / 12 * 1.4, sy: r / 12 * 0.75)
+            } else if v.kind == .snowmanBuilder, v.stage == .clearing || v.stage == .building {
+                let r = HelperVisit.ballRadius(v.load)
+                place(Sprites.snowball(scale: scale), x: v.x + v.dir * (v.kind.reach + r), groundY: ground.minY,
+                      sx: r / 12, sy: r / 12)
+            }
+        }
+        for l in helperLayers[used...] where !l.isHidden { l.isHidden = true; l.contents = nil }
     }
 
     // MARK: Flakes

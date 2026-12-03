@@ -31,6 +31,8 @@ struct Clump {
     var lands = true
     /// An ice shard rather than a lump of snow.
     var ice = false
+    /// A drop of melt water (drawn as a drop; never lands).
+    var water = false
 }
 
 /// An icicle hanging from a surface's top edge, global coords (y down).
@@ -40,6 +42,21 @@ struct Icicle: Equatable {
     var width: CGFloat    // at the top
     var length: CGFloat
     var column: Int       // pile column it hangs under
+}
+
+/// How fast snow packs into ice: it starts after lying `start` seconds, then freezes
+/// with `timeConstant`. `speed` 2 freezes twice as fast as the default.
+struct IceRate: Equatable, Sendable {
+    var start: CGFloat
+    var timeConstant: CGFloat
+
+    init(speed: Double) {
+        let s = CGFloat(min(4, max(0.25, speed.isFinite ? speed : 1)))
+        start = Pile.iceStart / s
+        timeConstant = Pile.iceTimeConstant / s
+    }
+
+    static let normal = IceRate(speed: 1)
 }
 
 /// Snow a clump of radius r stands for (the inverse of how piles are broken into clumps).
@@ -90,6 +107,11 @@ final class Pile {
     private(set) var snowVersion = 0
     /// Bumped whenever `visible` or `drapeVisible` change.
     private(set) var visibilityVersion = 0
+    /// Bumped by `markUrgent` when snow was taken off in a way that must show at once
+    /// (shaken off, broken off, cleared). Snow landing can wait for a batched redraw.
+    private(set) var urgentVersion = 0
+
+    func markUrgent() { urgentVersion &+= 1 }
     /// What `updateVisibility` last computed from, to skip identical recomputations.
     private var visibilityInput: (front: [CGRect], snowVersion: Int)?
 
@@ -203,8 +225,9 @@ final class Pile {
     static let icicleScale: CGFloat = 1
 
     /// Ages the snow by `dt` seconds: columns that have held snow long enough slowly
-    /// turn to ice from the bottom up. Empty columns start over.
-    func freeze(dt: CGFloat) {
+    /// turn to ice from the bottom up. Empty columns start over. With `rate` nil
+    /// (ice turned off) no ice forms and any there is goes.
+    func freeze(dt: CGFloat, rate: IceRate? = .normal) {
         var newIce = ice
         for i in h.indices {
             guard h[i] >= 0.3 else {
@@ -214,9 +237,14 @@ final class Pile {
                 continue
             }
             age[i] += dt
+            guard let rate else {
+                iceExact[i] = 0
+                newIce[i] = 0
+                continue
+            }
             var v = min(iceExact[i], h[i])
-            if age[i] > Pile.iceStart {
-                v += (h[i] - v) * (1 - exp(-dt / Pile.iceTimeConstant))
+            if age[i] > rate.start {
+                v += (h[i] - v) * (1 - exp(-dt / rate.timeConstant))
             }
             iceExact[i] = v
             // Clamp right away when snow was removed; otherwise only publish 0.5 pt
@@ -224,6 +252,33 @@ final class Pile {
             if newIce[i] > h[i] || v - newIce[i] >= 0.5 { newIce[i] = v }
         }
         if newIce != ice { ice = newIce }
+    }
+
+    // MARK: Thaw
+
+    /// The daytime thaw, `dt` seconds at `rate` (points per second at full warmth is
+    /// `peakThawRate`): only the icicles melt. They lose water, so they get shorter
+    /// in 0.5 pt steps and go once they're under a point. The snow on top stays.
+    func thaw(dt: CGFloat, rate: CGFloat) {
+        guard rate > 0, dt > 0 else { return }
+        // Icicles lose water: at the peak rate, about half their length in 8 minutes.
+        for side in 0..<2 where water[side] > 0 {
+            water[side] *= exp(-dt * rate * 0.15)
+            let len = min(maxDrape * Pile.icicleScale, 2.6 * sqrt(water[side]))
+            let q = (len * 2).rounded(.down) / 2
+            if q < 1 { water[side] = 0 }
+            let shown = q < 1 ? 0 : q
+            if shown != icicleLength[side] { icicleLength[side] = shown }
+        }
+    }
+
+    /// Where melt water drips from, global coords: the tips of the icicles.
+    func dripSpots() -> [CGPoint] {
+        var spots: [CGPoint] = []
+        for ic in icicles() where drapeVisible[ic.column] {
+            spots.append(CGPoint(x: ic.x + ic.width * 0.1, y: ic.top + ic.length))
+        }
+        return spots
     }
 
     /// Ice actually shown at column i (snow knocked off the top can leave less snow
