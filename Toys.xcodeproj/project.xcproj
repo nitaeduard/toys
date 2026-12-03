@@ -80,6 +80,7 @@
         "resources",
       ],
       "build-settings": {
+        "CODE_SIGN_ENTITLEMENTS": "Config/Snowfall.entitlements",
         "CODE_SIGN_STYLE": "Manual",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "",
@@ -89,6 +90,8 @@
         "INFOPLIST_KEY_CFBundleDisplayName": "Snowfall",
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.entertainment",
         "INFOPLIST_KEY_LSUIElement": "YES",
+        "INFOPLIST_KEY_NSLocationUsageDescription": "Snowfall uses your approximate location to know when the sun rises and sets, so the snow can thaw during the day.",
+        "INFOPLIST_KEY_NSLocationWhenInUseUsageDescription": "Snowfall uses your approximate location to know when the sun rises and sets, so the snow can thaw during the day.",
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/../Frameworks",
         "MARKETING_VERSION": "1.0",
         "PRODUCT_NAME": "$(TARGET_NAME)",

@@ -1,8 +1,15 @@
 import AppKit
+import IOKit.ps
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let world = World()
+    let settings = AppSettings()
+    let location = LocationStore()
+    lazy var settingsWindow = SettingsWindowController(settings: settings, location: location)
+    var helperItem: NSMenuItem!
+    /// Re-reads the time of day for the thaw and day/night snowfall.
+    var dayTimer: Timer?
     var overlays: [NSWindow] = []
     var statusItem: NSStatusItem!
     var axItem: NSMenuItem!
@@ -18,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pollTimer: Timer?
     var axTimer: Timer?
 
-    /// Reasons to stop animating and polling (Low Power Mode is read when needed).
+    /// Reasons to stop animating and polling (Low Power Mode and battery power are read when needed).
     enum PauseReason: String, Sendable { case screensAsleep, sessionInactive, screenLocked }
     var pauseReasons: Set<PauseReason> = []
     private(set) var paused = false
@@ -30,6 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        settings.onChange = { [weak self] in self?.applySettings() }
+        location.onChange = { [weak self] in self?.updateDayCycle() }
+        world.apply(settings.values)
         buildOverlays()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self else { return }
@@ -59,11 +69,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clear.target = self
         axItem = NSMenuItem(title: "Snow on Dock & Desktop Icons", action: #selector(toggleAX), keyEquivalent: "")
         axItem.target = self
-        let elf = NSMenuItem(title: "Send the Elf", action: #selector(sendElf), keyEquivalent: "")
-        elf.target = self
+        helperItem = NSMenuItem(title: "Send a Helper", action: #selector(sendHelpers), keyEquivalent: "")
+        helperItem.target = self
+        let prefs = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        prefs.target = self
         menu.addItem(clear)
-        menu.addItem(elf)
+        menu.addItem(helperItem)
         menu.addItem(axItem)
+        menu.addItem(.separator())
+        menu.addItem(prefs)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Snowfall", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -77,7 +91,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         world.refreshSurfaces()
         updatePaused()
         if !paused { startPolling() }
+        applySettings()
+        #if DEBUG
+        observeDebugCommands()
+        #endif
+        let day = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateDayCycle() }
+        }
+        day.tolerance = 5
+        RunLoop.main.add(day, forMode: .common)
+        dayTimer = day
     }
+
+    #if DEBUG
+    /// Debug builds only, for trying things out from Terminal:
+    ///   send a helper: post "snowfall.debug.send" with the helper's name as the object
+    ///   force the thaw: `defaults write <bundle id> debug.warmth -float 1` (0...1; delete to stop)
+    func observeDebugCommands() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("snowfall.debug.send"), object: nil, queue: .main) { [weak self] n in
+            let kind = (n.object as? String).flatMap(Helper.init)
+            MainActor.assumeIsolated { self?.world.sendHelpers(only: kind) }
+        }
+        // Opens Settings and writes a picture of it to the file named by the object.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("snowfall.debug.settings"), object: nil, queue: .main) { [weak self] n in
+            guard let path = n.object as? String else { return }
+            MainActor.assumeIsolated {
+                self?.settingsWindow.show()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    guard let view = NSApp.windows.first(where: { $0.title == "Snowfall Settings" })?.contentView,
+                          let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                }
+            }
+        }
+        // Writes every character sprite, at 2x, as PNGs into the folder named by the object.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("snowfall.debug.sprites"), object: nil, queue: .main) { n in
+            guard let dir = n.object as? String else { return }
+            MainActor.assumeIsolated {
+                var sprites: [(String, CGImage)] = [("snowman", Sprites.snowman(scale: 2).image),
+                                                    ("snowball", Sprites.snowball(scale: 2).image)]
+                for kind in Helper.allCases {
+                    for pose in 0..<3 { sprites.append(("\(kind.rawValue)-\(pose)", Sprites.helper(kind, pose: pose, scale: 2).image)) }
+                }
+                sprites.append(("drop", Sprites.drop(r: 1.2, scale: 2).image))
+                for (name, image) in sprites {
+                    let rep = NSBitmapImageRep(cgImage: image)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: Settings
+
+    /// Takes on changed settings (called once per change, not per frame).
+    func applySettings() {
+        world.apply(settings.values)
+        if settings.values.daytime == .sun && (settings.values.thaw || settings.values.dayNightSnowfall) {
+            location.refreshIfStale()
+        }
+        updateDayCycle()
+        updatePaused()
+    }
+
+    /// Daytime today: the fixed hours, or sunrise to sunset where the Mac is
+    /// (fixed hours until the location is known).
+    func daytimeWindow(now: Date) -> DayWindow? {
+        let s = settings.values
+        if s.daytime == .sun, let c = location.coordinate {
+            return sunDay(on: now, latitude: c.latitude, longitude: c.longitude, timeZone: .current).daytime
+        }
+        return DayWindow(start: Double(s.dayStartHour), end: Double(s.dayEndHour))
+    }
+
+    /// How warm it is and how hard it snows at this time of day (every 30 s).
+    func updateDayCycle() {
+        let s = settings.values
+        let now = Date()
+        let window = daytimeWindow(now: now)
+        let hour = localHour(of: now, in: .current)
+        world.thawRate = s.thaw ? peakThawRate * CGFloat(warmth(atHour: hour, window: window)) : 0
+        #if DEBUG
+        if let w = UserDefaults.standard.object(forKey: "debug.warmth") as? Double { world.thawRate = peakThawRate * CGFloat(w) }
+        #endif
+        world.snowfallFactor = s.dayNightSnowfall ? snowfallFactor(daylight: daylight(atHour: hour, window: window)) : 1
+    }
+
+    @objc func showSettings() { settingsWindow.show() }
 
     // MARK: Pausing
 
@@ -107,14 +212,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updatePaused() }
         }
+        // Plugged in or unplugged. The source is on the main run loop, so the callback runs there.
+        if let source = IOPSNotificationCreateRunLoopSource({ _ in
+            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.updatePaused() }
+        }, nil)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        }
+    }
+
+    /// Running on battery power (false on a desktop Mac, or when it can't tell).
+    var onBattery: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return (type as String) == kIOPMBatteryPowerKey
     }
 
     func updatePaused() {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let shouldPause = !pauseReasons.isEmpty || lowPower
+        let battery = settings.values.pauseOnBattery && onBattery
+        let shouldPause = !pauseReasons.isEmpty || lowPower || battery
         guard shouldPause != paused else { return }
         paused = shouldPause
-        let why = pauseReasons.map(\.rawValue).sorted() + (lowPower ? ["lowPower"] : [])
+        let why = pauseReasons.map(\.rawValue).sorted() + (lowPower ? ["lowPower"] : []) + (battery ? ["battery"] : [])
         NSLog("%@", "Snowfall \(paused ? "paused" : "resumed") \(why)")
         if paused {
             displayLink?.isPaused = true
@@ -173,6 +292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axItem.state = axEnabled && trusted ? .on : .off
         axItem.title = trusted ? "Snow on Dock & Desktop Icons"
         : "Snow on Dock & Desktop Icons (needs Accessibility)…"
+        let helpers = settings.values.helpers
+        helperItem.title = helpers == [.elf] || helpers.isEmpty ? "Send the Elf" : "Send a Helper"
     }
     
     /// With permission: a plain on/off switch. Without: ask for permission.
@@ -251,5 +372,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     
     @objc func clearSnow() { world.clearSnow() }
-    @objc func sendElf() { world.sendElves() }
+    @objc func sendHelpers() { world.sendHelpers() }
 }

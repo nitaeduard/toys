@@ -13,8 +13,11 @@ let maxFlakeCount = 2000
 /// flakes are spread), at the reference density. With a fixed count, unplugging the
 /// external monitors packed all the flakes onto the one small screen (6x as dense),
 /// so it snowed much harder and the piles grew several times faster.
-func flakeCount(forDesktop size: CGSize) -> Int {
+/// `multiplier` scales the density (the snow amount setting, day and night); the
+/// result is still capped at `maxFlakeCount`.
+func flakeCount(forDesktop size: CGSize, multiplier: CGFloat = 1) -> Int {
     let area = max(0, size.width) * max(0, size.height)
-    let count = (CGFloat(referenceFlakeCount) * area / referenceDesktopArea).rounded()
+    let m = multiplier.isFinite ? max(0, multiplier) : 1
+    let count = (CGFloat(referenceFlakeCount) * m * area / referenceDesktopArea).rounded()
     return min(maxFlakeCount, Int(count))
 }

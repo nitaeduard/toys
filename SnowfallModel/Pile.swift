@@ -31,6 +31,8 @@ struct Clump {
     var lands = true
     /// An ice shard rather than a lump of snow.
     var ice = false
+    /// A drop of melt water (drawn as a drop; never lands).
+    var water = false
 }
 
 /// An icicle hanging from a surface's top edge, global coords (y down).
@@ -40,6 +42,21 @@ struct Icicle: Equatable {
     var width: CGFloat    // at the top
     var length: CGFloat
     var column: Int       // pile column it hangs under
+}
+
+/// How fast snow packs into ice: it starts after lying `start` seconds, then freezes
+/// with `timeConstant`. `speed` 2 freezes twice as fast as the default.
+struct IceRate: Equatable, Sendable {
+    var start: CGFloat
+    var timeConstant: CGFloat
+
+    init(speed: Double) {
+        let s = CGFloat(min(4, max(0.25, speed.isFinite ? speed : 1)))
+        start = Pile.iceStart / s
+        timeConstant = Pile.iceTimeConstant / s
+    }
+
+    static let normal = IceRate(speed: 1)
 }
 
 /// Snow a clump of radius r stands for (the inverse of how piles are broken into clumps).
@@ -76,6 +93,9 @@ final class Pile {
     private(set) var age: [CGFloat]
     /// Exact ice depth; `ice` follows it in coarse steps.
     private var iceExact: [CGFloat]
+    /// Snow melted by the thaw but not yet taken off `h`/`drape` (taken in 0.5 pt steps).
+    private var meltDebt: [CGFloat]
+    private var drapeMeltDebt: [CGFloat]
     /// Melt water collected on the left (0) and right (1) sides.
     private(set) var water: [CGFloat] = [0, 0]
     /// Length of the longest icicle at the left (0) and right (1) top corner, in 0.5 pt steps.
@@ -137,6 +157,8 @@ final class Pile {
         ice = Array(repeating: 0, count: n)
         age = Array(repeating: 0, count: n)
         iceExact = Array(repeating: 0, count: n)
+        meltDebt = Array(repeating: 0, count: n)
+        drapeMeltDebt = Array(repeating: 0, count: n)
         cornerRadius = r
         icicleLayout = (0..<2).map { _ in
             [(CGFloat(2), CGFloat(1)), (7, 0.6), (12, 0.35)].map { dx, scale in
@@ -203,8 +225,9 @@ final class Pile {
     static let icicleScale: CGFloat = 1
 
     /// Ages the snow by `dt` seconds: columns that have held snow long enough slowly
-    /// turn to ice from the bottom up. Empty columns start over.
-    func freeze(dt: CGFloat) {
+    /// turn to ice from the bottom up. Empty columns start over. With `rate` nil
+    /// (ice turned off) no ice forms and any there is goes.
+    func freeze(dt: CGFloat, rate: IceRate? = .normal) {
         var newIce = ice
         for i in h.indices {
             guard h[i] >= 0.3 else {
@@ -214,9 +237,14 @@ final class Pile {
                 continue
             }
             age[i] += dt
+            guard let rate else {
+                iceExact[i] = 0
+                newIce[i] = 0
+                continue
+            }
             var v = min(iceExact[i], h[i])
-            if age[i] > Pile.iceStart {
-                v += (h[i] - v) * (1 - exp(-dt / Pile.iceTimeConstant))
+            if age[i] > rate.start {
+                v += (h[i] - v) * (1 - exp(-dt / rate.timeConstant))
             }
             iceExact[i] = v
             // Clamp right away when snow was removed; otherwise only publish 0.5 pt
@@ -224,6 +252,64 @@ final class Pile {
             if newIce[i] > h[i] || v - newIce[i] >= 0.5 { newIce[i] = v }
         }
         if newIce != ice { ice = newIce }
+    }
+
+    // MARK: Thaw
+
+    /// Melts the snow by `dt` seconds at `rate` points per second (loose snow; ice
+    /// melts slower). The overhanging drape melts faster and icicles shorten.
+    /// Changes are made in 0.5 pt steps so the renderer redraws rarely.
+    func thaw(dt: CGFloat, rate: CGFloat) {
+        guard rate > 0, dt > 0 else { return }
+        var newH = h, newDrape = drape
+        for i in h.indices {
+            if h[i] > 0 {
+                let loose = h[i] - min(iceExact[i], h[i])
+                meltDebt[i] += (loose > 0.25 ? rate : rate * iceThawFactor) * dt
+                if meltDebt[i] >= 0.5 {
+                    let step = (meltDebt[i] * 2).rounded(.down) / 2
+                    meltDebt[i] -= step
+                    newH[i] = newH[i] - step < 0.3 ? 0 : newH[i] - step
+                    iceExact[i] = min(iceExact[i], newH[i])
+                }
+            } else {
+                meltDebt[i] = 0
+            }
+            if drape[i] > 0 {
+                drapeMeltDebt[i] += rate * 1.5 * dt
+                if drapeMeltDebt[i] >= 0.5 {
+                    let step = (drapeMeltDebt[i] * 2).rounded(.down) / 2
+                    drapeMeltDebt[i] -= step
+                    newDrape[i] = newDrape[i] - step < 0.5 ? 0 : newDrape[i] - step
+                }
+            } else {
+                drapeMeltDebt[i] = 0
+            }
+        }
+        if newH != h { h = newH }
+        if newDrape != drape { drape = newDrape }
+        // Icicles lose water: at the peak rate, about half their length in 8 minutes.
+        for side in 0..<2 where water[side] > 0 {
+            water[side] *= exp(-dt * rate * 0.15)
+            let len = min(maxDrape * Pile.icicleScale, 2.6 * sqrt(water[side]))
+            let q = (len * 2).rounded(.down) / 2
+            if q < 1 { water[side] = 0 }
+            let shown = q < 1 ? 0 : q
+            if shown != icicleLength[side] { icicleLength[side] = shown }
+        }
+    }
+
+    /// Where melt water drips from, global coords: the tips of the snow hanging over
+    /// the front (every few columns) and of the icicles.
+    func dripSpots() -> [CGPoint] {
+        var spots: [CGPoint] = []
+        for i in stride(from: 0, to: h.count, by: 4) where drapeVisible[i] && drape[i] > 1.5 {
+            spots.append(CGPoint(x: frame.minX + (CGFloat(i) + 0.5) * bucketW, y: frame.minY + base[i] + drape[i]))
+        }
+        for ic in icicles() where drapeVisible[ic.column] {
+            spots.append(CGPoint(x: ic.x + ic.width * 0.1, y: ic.top + ic.length))
+        }
+        return spots
     }
 
     /// Ice actually shown at column i (snow knocked off the top can leave less snow

@@ -47,10 +47,26 @@ final class World {
     /// Screen frames, global top-left coords. Each screen with nothing below it gets
     /// a "ground" pile along its bottom edge that catches falling snow.
     var screens: [CGRect] = []
-    /// Elves shovelling the ground snow away, walking along the bottom of a screen.
-    var elves: [Elf] = []
-    private var lastElfDir: [String: CGFloat] = [:]
-    private var elfCheck: CGFloat = 0
+    /// Helpers clearing the ground snow away, along the bottom of a screen (Helpers.swift).
+    var helpers: [HelperVisit] = []
+    /// Snowmen left behind by the snowman builder.
+    var snowmen: [Snowman] = []
+    var lastHelperDir: [String: CGFloat] = [:]
+    var helperCheck: CGFloat = 0
+
+    // Settings, set by `apply` when they change (never read from UserDefaults per frame).
+    private var amountMultiplier: CGFloat = 1
+    /// Heavier snow at night, lighter by day (1 when that setting is off).
+    var snowfallFactor: CGFloat = 1
+    /// How fast loose snow melts right now, points per second (0 at night or with the thaw off).
+    var thawRate: CGFloat = 0
+    private(set) var iceRate: IceRate? = .normal
+    private var shakeOnFocus = true
+    private(set) var enabledHelpers: Set<Helper> = Set(Helper.allCases)
+    private(set) var helpersComeOnTheirOwn = true
+    /// Where melt water drips from (refreshed with the thaw), and drops owed.
+    private var dripSpots: [CGPoint] = []
+    private var dripBudget: CGFloat = 0
     /// Time since piles last aged (they freeze every couple of seconds, not every frame).
     private var freezeClock: CGFloat = 0
 
@@ -59,15 +75,23 @@ final class World {
     private var focusChange: (key: String, time: CFTimeInterval)?
 
     static let groundDepth: CGFloat = 56
-    /// The elf comes when a screen's ground snow is deeper than half the Dock's
+    /// A helper comes when a screen's ground snow is deeper than half the Dock's
     /// height somewhere, or covers more than this fraction of the screen's width.
     static let elfWidthThreshold: CGFloat = 0.7
     /// Dock height to use when it isn't known (Dock snow off, or another screen).
     static let defaultDockHeight: CGFloat = 64
-    /// Seconds for one pass across a screen, whatever its width.
-    static let elfPassTime: CGFloat = 10
-    /// How far in front of the elf's feet the shovel blade is.
-    static let elfReach: CGFloat = 22
+
+    /// Takes on changed settings.
+    func apply(_ s: SnowSettings) {
+        amountMultiplier = s.amount.multiplier
+        if s.iceRate == nil, iceRate != nil {
+            for pile in piles.values { pile.clearIcicles() }   // the ice goes at the next freeze
+        }
+        iceRate = s.iceRate
+        shakeOnFocus = s.shakeOnFocus
+        enabledHelpers = s.helpers
+        helpersComeOnTheirOwn = s.helpersComeOnTheirOwn
+    }
 
     func newFlake(anywhere: Bool) -> Flake {
         let r = CGFloat.random(in: 1...3.2)
@@ -203,7 +227,7 @@ final class World {
     private func shakeFocusedWindow(now: CFTimeInterval) {
         guard let change = focusChange, now - change.time > 0.35 else { return }
         focusChange = nil
-        guard change.key == frontWindow, abs(lastSpaceChange - change.time) > 1.5,
+        guard shakeOnFocus, change.key == frontWindow, abs(lastSpaceChange - change.time) > 1.5,
               let pile = piles[change.key] else { return }
         shakeOff(pile, key: change.key, columns: pile.h.indices)
     }
@@ -329,6 +353,7 @@ final class World {
             pile.clearIcicles()
         }
         clumps.removeAll()
+        snowmen.removeAll()
     }
 
     /// Dock magnification: an item that grows or shrinks knocks the snow off
@@ -378,7 +403,7 @@ final class World {
             }
             // Blown into a window from the side: it stops there instead of drifting across.
             if isWindow, let side = sideEntered(prevX: prev.x, rect: rect) {
-                pile.addWater(side: side, f.r * 0.35)
+                if iceRate != nil { pile.addWater(side: side, f.r * 0.35) }
                 return .side(x: side == 0 ? rect.minX - 0.5 : rect.maxX + 0.5)
             }
             return .none   // drifting in front of it (desktop icons, the Dock, the ground)
@@ -390,12 +415,25 @@ final class World {
         t += dt
         wind = sin(t * 0.13) * 12 + sin(t * 0.37) * 5
 
-        let target = flakeCount(forDesktop: desktop.size)   // same density on any screens
-        if flakes.count < target {
+        // Same density on any screens, times the snow amount and the time of day.
+        // New flakes come in a few per frame; extra ones go as they reach the bottom.
+        let target = flakeCount(forDesktop: desktop.size, multiplier: amountMultiplier * snowfallFactor)
+        if flakes.isEmpty || flakes.count * 2 < target {
             flakes += (flakes.count..<target).map { _ in newFlake(anywhere: true) }
-        } else if flakes.count > target {
-            flakes.removeLast(flakes.count - target)
+        } else if flakes.count < target {
+            let add = min(target - flakes.count, max(1, Int(dt * 150)))
+            flakes += (0..<add).map { _ in newFlake(anywhere: true) }
         }
+        var surplus = flakes.count - target
+        /// A flake that's done: starts again at the top, or goes if there are too many.
+        func respawn() -> Flake {
+            guard surplus > 0 else { return newFlake(anywhere: false) }
+            surplus -= 1
+            var gone = newFlake(anywhere: false)
+            gone.r = -1
+            return gone
+        }
+        let removing = surplus > 0
 
         for i in flakes.indices {
             var f = flakes[i]
@@ -403,7 +441,7 @@ final class World {
                 // Stuck to a window's side: slides down a little while it melts away.
                 f.melt += dt / 1.5
                 f.p.y += 6 * dt
-                flakes[i] = f.melt >= 1 ? newFlake(anywhere: false) : f
+                flakes[i] = f.melt >= 1 ? respawn() : f
                 continue
             }
             let prev = f.p
@@ -416,15 +454,16 @@ final class World {
 
             switch land(f, prev: prev) {
             case .landed:
-                f = newFlake(anywhere: false)
+                f = respawn()
             case .side(let x):
                 f.p.x = x
                 f.melt = 0
             case .none:
-                if f.p.y > desktop.maxY + 5 { f = newFlake(anywhere: false) }
+                if f.p.y > desktop.maxY + 5 { f = respawn() }
             }
             flakes[i] = f
         }
+        if removing { flakes.removeAll { $0.r < 0 } }
 
         // Landing clumps can break chunks off and add new clumps, so collect anew.
         let falling = clumps
@@ -440,12 +479,31 @@ final class World {
             clumps.append(c)
         }
 
-        updateElves(dt: dt)
+        updateHelpers(dt: dt)
+        drip(dt: dt)
 
         freezeClock += dt
         if freezeClock >= 2 {
-            for pile in piles.values { pile.freeze(dt: freezeClock) }
+            for pile in piles.values {
+                pile.thaw(dt: freezeClock, rate: thawRate)
+                pile.freeze(dt: freezeClock, rate: iceRate)
+            }
+            dripSpots = thawRate > 0 ? stack.flatMap { $0.pile.dripSpots() } : []
             freezeClock = 0
+        }
+    }
+
+    /// Melt water drips from the overhanging snow and the icicles while it thaws.
+    private func drip(dt: CGFloat) {
+        guard thawRate > 0, !dripSpots.isEmpty else { dripBudget = 0; return }
+        // About one drop every 4 s per spot at the warmest time of day.
+        dripBudget += CGFloat(dripSpots.count) * 0.25 * (thawRate / peakThawRate) * dt
+        while dripBudget >= 1 {
+            dripBudget -= 1
+            guard let p = dripSpots.randomElement() else { break }
+            clumps.append(Clump(p: CGPoint(x: p.x + .random(in: -0.5...0.5), y: p.y + 1),
+                                v: CGVector(dx: 0, dy: .random(in: 10...30)),
+                                r: .random(in: 0.9...1.4), lands: false, water: true))
         }
     }
 
@@ -473,83 +531,4 @@ final class World {
         }
         return false
     }
-
-    // MARK: Elves
-
-    /// Sends an elf to every ground that has snow on it (menu command).
-    func sendElves() {
-        for key in order where key.hasPrefix("ground") { sendElf(to: key) }
-    }
-
-    /// Height of the Dock on the screen whose bottom edge is `ground`, or on any
-    /// screen if it's elsewhere, or a typical height if it isn't known.
-    private func dockHeight(near ground: CGRect) -> CGFloat {
-        let docks = axSurfaces.dock.map(\.rect)
-        let here = docks.first { $0.minX < ground.maxX && $0.maxX > ground.minX && abs($0.maxY - ground.minY) < 200 }
-        return (here ?? docks.first)?.height ?? World.defaultDockHeight
-    }
-
-    private func sendElf(to key: String) {
-        guard let pile = piles[key], !elves.contains(where: { $0.ground == key }) else { return }
-        let dir: CGFloat = -(lastElfDir[key] ?? -1)   // alternate sides, first from the left
-        lastElfDir[key] = dir
-        let x = dir > 0 ? pile.frame.minX - 40 : pile.frame.maxX + 40
-        elves.append(Elf(ground: key, x: x, dir: dir, phase: 0))
-    }
-
-    private func updateElves(dt: CGFloat) {
-        elfCheck += dt
-        if elfCheck > 1 {
-            elfCheck = 0
-            for key in order where key.hasPrefix("ground") {
-                guard let pile = piles[key], !elves.contains(where: { $0.ground == key }) else { continue }
-                // Half the Dock's height, but never more than the ground can hold.
-                let depthLimit = min(dockHeight(near: pile.frame) / 2, World.groundDepth * 0.7)
-                let depth = pile.maxDepth, covered = pile.coveredFraction()
-                if depth > depthLimit || covered > World.elfWidthThreshold {
-                    NSLog("%@", "Elf to \(key): deepest \(Int(depth)) pt (limit \(Int(depthLimit))), covered \(Int(covered * 100))%")
-                    sendElf(to: key)
-                }
-            }
-        }
-        elves = elves.compactMap { e in
-            guard let pile = piles[e.ground] else { return nil }
-            var e = e
-            let oldBlade = e.x + e.dir * World.elfReach
-            // Walks from 40 pt off one edge to 50 pt past the other in elfPassTime.
-            e.x += e.dir * (pile.frame.width + 90) / World.elfPassTime * dt
-            e.phase += dt * 8
-            let newBlade = e.x + e.dir * World.elfReach
-            shovel(pile, key: e.ground, columns: pile.columns(from: min(oldBlade, newBlade), to: max(oldBlade, newBlade)),
-                   dir: e.dir)
-            let gone = e.dir > 0 ? e.x > pile.frame.maxX + 50 : e.x < pile.frame.minX - 50
-            return gone ? nil : e
-        }
-    }
-
-    /// The elf's shovel clears these ground columns, tossing the snow back over its shoulder.
-    private func shovel(_ pile: Pile, key: String, columns: Range<Int>, dir: CGFloat) {
-        for b in columns where pile.h[b] > 0.3 {
-            let h = pile.h[b]
-            if pile.visible[b] {
-                let x = pile.frame.minX + (CGFloat(b) + 0.5) * bucketW
-                for _ in 0..<min(3, 1 + Int(h / 12)) {
-                    clumps.append(Clump(
-                        p: CGPoint(x: x, y: pile.frame.minY - h * .random(in: 0.3...1)),
-                        v: CGVector(dx: -dir * .random(in: 30...130), dy: -.random(in: 160...330)),
-                        r: .random(in: 1.8...3.2), from: key, lands: false))
-                }
-            }
-            pile.h[b] = 0
-        }
-        if clumps.count > 8000 { clumps.removeFirst(clumps.count - 8000) }
-    }
-}
-
-/// A little elf with a snow shovel, walking along the bottom of a screen.
-struct Elf {
-    let ground: String   // key of the ground pile it clears
-    var x: CGFloat       // feet, global x
-    let dir: CGFloat     // +1 walking right, -1 left
-    var phase: CGFloat   // walk cycle
 }
