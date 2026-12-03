@@ -6,6 +6,10 @@ Small macOS toys in a single Xcode project. Currently the main one is **Snowfall
 
 A menu-bar app (❄︎) that makes it snow over your desktop. Snow falls over every window, piles up on window tops, desktop widgets, the Dock and desktop icons, and falls off when they move.
 
+<p align="center">
+  <img src="docs/images/snowfall.jpg" alt="Snowfall: snow piled on Xcode and Safari windows, desktop widgets and the Dock, with icicles and a snowman" width="900">
+</p>
+
 - **Piles that follow shapes:** snow builds up along the top of each window and hugs its rounded corners. On desktop icons it follows the icon's real outline. Once a pile is full, extra snow hangs over the front edge until a chunk breaks off.
 - **Cascades:** snow knocked off a window tumbles down and can land on the windows below. A bare surface catches most of it; where snow already lies, most of it tumbles on.
 - **Moving things shake it off:** moving, resizing, closing, minimising or hiding a window drops its snow. When a window comes to the front, it shakes its snow off as well. Switching Spaces keeps each window's snow for when you come back.
