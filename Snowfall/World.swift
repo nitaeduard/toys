@@ -30,6 +30,17 @@ final class World {
     var axSurfaces: (dock: [Surface], icons: [Surface]) = ([], [])
     /// Frames of the individual Dock items, to notice magnification.
     var dockItems: [CGRect] = []
+    /// The Dock's frames while not magnified: the ground is hidden behind these, so
+    /// its drifts don't shrink while the Dock magnifies.
+    private(set) var dockRest = DockRest()
+
+    /// Takes a new Dock scan: knocks snow off magnifying items, then updates the surfaces.
+    func updateDock(_ surfaces: [Surface], items: [CGRect]) {
+        updateDockItems(items)
+        axSurfaces.dock = surfaces
+        dockRest.update(Dictionary(surfaces.map { ($0.key, $0.rect) }) { a, _ in a },
+                        itemHeights: items.map(\.height))
+    }
 
     // Telling apart why a window disappeared.
     var windowPIDs: [String: Int] = [:]                  // window key → owning process
@@ -186,15 +197,11 @@ final class World {
         // Pile.updateVisibility only tests the front rects that overlap the pile and
         // skips the work when they and the snow are unchanged since last time.
         let rects = surfaces.map(\.rect)
+        // The ground is hidden behind the Dock's resting frame, not its magnified one.
+        let groundFront = surfaces.map { $0.key.hasPrefix("dock") ? dockRest.frame($0.key, live: $0.rect) : $0.rect }
         for (i, s) in surfaces.enumerated() {
             if s.key.hasPrefix("ground") {
-                // Anything reaching down near the bottom (the Dock floats a few points
-                // above it, windows may end just short) hides the ground behind it.
-                let bottom = s.rect.minY
-                let front = rects[..<i].map { r in
-                    r.maxY > bottom - 24 && r.minY < bottom
-                        ? CGRect(x: r.minX, y: r.minY, width: r.width, height: bottom + 1 - r.minY) : r
-                }
+                let front = groundOccluders(Array(groundFront[..<i]), bottom: s.rect.minY)
                 piles[s.key]?.updateVisibility(front: front[...])
             } else {
                 piles[s.key]?.updateVisibility(front: rects[..<i])
@@ -381,6 +388,7 @@ final class World {
         for s in axSurfaces.dock + axSurfaces.icons { if let p = piles[s.key] { shakeOff(p, key: s.key) } }
         axSurfaces = ([], [])
         dockItems = []
+        dockRest = DockRest()
     }
 
     // MARK: Simulation

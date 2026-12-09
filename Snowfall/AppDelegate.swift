@@ -336,8 +336,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.axBusy = false
                 if let cards { self.world.widgetCards = cards }
                 guard self.axEnabled == enabled else { return }   // toggled meanwhile
-                self.world.updateDockItems(dock.items)
-                self.world.axSurfaces = (dock.surfaces, icons ?? self.world.axSurfaces.icons)
+                self.world.updateDock(dock.surfaces, items: dock.items)
+                if let icons { self.world.axSurfaces.icons = icons }
                 let result = self.world.axSurfaces
                 // Log changes: `log stream --predicate 'process == "Snowfall"'`
                 let msg = "AX enabled=\(enabled) trusted=\(AXIsProcessTrusted()) dock=\(result.dock.count) icons=\(result.icons.count)"
