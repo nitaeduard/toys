@@ -18,8 +18,20 @@ final class AppSettings {
     }
     @ObservationIgnored var onChange: (() -> Void)?
 
+    /// The whole snow effect on or off (menu ❄︎ › Turn Snow Off/On, and Settings).
+    /// Kept apart from `values`, so Restore Defaults doesn't turn it back on.
+    var snowOn: Bool {
+        didSet {
+            guard snowOn != oldValue else { return }
+            UserDefaults.standard.set(snowOn, forKey: SnowSwitch.key)
+            onSnowOnChange?()
+        }
+    }
+    @ObservationIgnored var onSnowOnChange: (() -> Void)?
+
     init() {
         values = SnowSettings(read: { UserDefaults.standard.object(forKey: $0) })
+        snowOn = SnowSwitch.read(UserDefaults.standard.object(forKey: SnowSwitch.key))
     }
 }
 

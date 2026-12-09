@@ -58,6 +58,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Snow") {
+                Toggle(isOn: $settings.snowOn) {
+                    Text("Snow")
+                    Text("When off, the snow is hidden and Snowfall uses no CPU. Also in the menu: Turn Snow Off (⌘S), or Option-click ❄︎.")
+                }
                 Picker("Amount", selection: v.amount) {
                     ForEach(SnowAmount.allCases, id: \.self) { Text($0.title).tag($0) }
                 }

@@ -2,7 +2,7 @@ import AppKit
 import IOKit.ps
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     let world = World()
     let settings = AppSettings()
     let location = LocationStore()
@@ -25,10 +25,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pollTimer: Timer?
     var axTimer: Timer?
 
-    /// Reasons to stop animating and polling (Low Power Mode and battery power are read when needed).
-    enum PauseReason: String, Sendable { case screensAsleep, sessionInactive, screenLocked }
+    /// Reasons that come from notifications (screens asleep, locked, user switched away).
+    /// The on/off switch, Low Power Mode and battery power are read when needed.
     var pauseReasons: Set<PauseReason> = []
-    private(set) var paused = false
+    private(set) var runState = RunState.running
+    var paused: Bool { runState.isStopped }
+    var toggleItem: NSMenuItem!
+    /// Says why the snow is paused; hidden while it runs or is turned off.
+    var statusLine: NSMenuItem!
+    var menu: NSMenu!
     
     /// User's choice for Dock & desktop-icon snow (only takes effect once permission is granted).
     var axEnabled: Bool {
@@ -38,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         settings.onChange = { [weak self] in self?.applySettings() }
+        settings.onSnowOnChange = { [weak self] in self?.updatePaused() }
+        runState = RunState(reasons: allPauseReasons)   // before the overlays, so they stay hidden if off
         location.onChange = { [weak self] in self?.updateDayCycle() }
         world.apply(settings.values)
         buildOverlays()
@@ -63,8 +70,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "❄︎"
-        let menu = NSMenu()
+        // No `statusItem.menu`: the click handler opens the menu, or toggles the snow on Option-click.
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(statusItemClicked)
+        statusItem.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        menu = NSMenu()
         menu.delegate = self
+        toggleItem = NSMenuItem(title: "Turn Snow Off", action: #selector(toggleSnow), keyEquivalent: "s")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        statusLine.target = self
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
         let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "")
         clear.target = self
         axItem = NSMenuItem(title: "Snow on Dock & Desktop Icons", action: #selector(toggleAX), keyEquivalent: "")
@@ -80,7 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(prefs)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Snowfall", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem.menu = menu
         
         // Ask for Accessibility once; afterwards it's available from the menu.
         if !AXIsProcessTrusted() && !UserDefaults.standard.bool(forKey: "askedAX") {
@@ -88,30 +105,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             requestAX()
         }
         
+        statusItem.button?.appearsDisabled = runState == .off
         world.refreshSurfaces()
-        updatePaused()
         if !paused { startPolling() }
         applySettings()
         #if DEBUG
         observeDebugCommands()
         #endif
-        let day = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateDayCycle() }
-        }
-        day.tolerance = 5
-        RunLoop.main.add(day, forMode: .common)
-        dayTimer = day
     }
 
     #if DEBUG
     /// Debug builds only, for trying things out from Terminal:
     ///   send a helper: post "snowfall.debug.send" with the helper's name as the object
+    ///   turn the snow off or on: post "snowfall.debug.toggle"
     ///   force the thaw: `defaults write <bundle id> debug.warmth -float 1` (0...1; delete to stop)
     func observeDebugCommands() {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("snowfall.debug.send"), object: nil, queue: .main) { [weak self] n in
             let kind = (n.object as? String).flatMap(Helper.init)
             MainActor.assumeIsolated { self?.world.sendHelpers(only: kind) }
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("snowfall.debug.toggle"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.toggleSnow() }
         }
         // Opens Settings and writes a picture of it to the file named by the object.
         DistributedNotificationCenter.default().addObserver(
@@ -227,25 +243,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (type as String) == kIOPMBatteryPowerKey
     }
 
+    /// Every current reason to stop the snow, including the user's on/off switch.
+    var allPauseReasons: Set<PauseReason> {
+        var reasons = pauseReasons
+        if !settings.snowOn { reasons.insert(.turnedOff) }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { reasons.insert(.lowPower) }
+        if settings.values.pauseOnBattery && onBattery { reasons.insert(.battery) }
+        return reasons
+    }
+
+    /// Starts, pauses or turns off the snow to match the pause reasons. While the
+    /// snow is turned off, no other reason going away can start it again.
     func updatePaused() {
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let battery = settings.values.pauseOnBattery && onBattery
-        let shouldPause = !pauseReasons.isEmpty || lowPower || battery
-        guard shouldPause != paused else { return }
-        paused = shouldPause
-        let why = pauseReasons.map(\.rawValue).sorted() + (lowPower ? ["lowPower"] : []) + (battery ? ["battery"] : [])
-        NSLog("%@", "Snowfall \(paused ? "paused" : "resumed") \(why)")
-        if paused {
+        let reasons = allPauseReasons
+        let state = RunState(reasons: reasons)
+        guard state != runState else { return }
+        let old = runState
+        runState = state
+        NSLog("%@", "Snowfall \(state) \(reasons.map(\.rawValue).sorted())")
+        statusItem?.button?.appearsDisabled = state == .off   // a dimmed ❄︎ while off
+
+        if state == .off {
+            overlays.forEach { $0.orderOut(nil) }
+        } else if old == .off {
+            overlays.forEach { $0.orderFrontRegardless() }
+            // Turned on while something else keeps it paused: show the snow that's there.
+            if state == .paused { for w in overlays { (w.contentView as? SnowView)?.render() } }
+        }
+        if state.isStopped {
             displayLink?.isPaused = true
             pollTimer?.invalidate(); pollTimer = nil
             axTimer?.invalidate(); axTimer = nil
+            dayTimer?.invalidate(); dayTimer = nil
         } else {
+            // The snow stays where it was; piles on windows that moved meanwhile fall off.
             lastTick = CACurrentMediaTime()   // no jump in dt after the pause
             world.refreshSurfaces()
+            updateDayCycle()
             startPolling()
             displayLink?.isPaused = false
         }
     }
+
+    /// Option-click on ❄︎ turns the snow off or on; any other click opens the menu.
+    @objc func statusItemClicked() {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .leftMouseDown && event.modifierFlags.contains(.option) {
+            toggleSnow()
+            return
+        }
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)   // opens the menu, and returns when it closes
+        statusItem.menu = nil
+    }
+
+    @objc func toggleSnow() { settings.snowOn.toggle() }
 
     /// Window list polling 5x/s (snow reacts to a moved window within 0.2 s), and
     /// Accessibility polling 10x/s.
@@ -257,9 +309,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ax = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.scanAX() }
         }
-        for t in [poll, ax] { RunLoop.main.add(t, forMode: .common) }
+        // The time of day, for the thaw and day/night snowfall.
+        let day = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateDayCycle() }
+        }
+        day.tolerance = 5
+        for t in [poll, ax, day] { RunLoop.main.add(t, forMode: .common) }
         pollTimer = poll
         axTimer = ax
+        dayTimer = day
     }
     
     /// Dock every tick (10x/s, so magnification reacts quickly); desktop icons and
@@ -295,6 +353,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         : "Snow on Dock & Desktop Icons (needs Accessibility)…"
         let helpers = settings.values.helpers
         helperItem.title = helpers == [.elf] || helpers.isEmpty ? "Send the Elf" : "Send a Helper"
+        toggleItem.title = settings.snowOn ? "Turn Snow Off" : "Turn Snow On"
+        let reasons = allPauseReasons
+        let status = pauseStatus(reasons: reasons)
+        statusLine.isHidden = status == nil
+        statusLine.title = status ?? ""
+        // Pausing on battery is a setting, so that line opens Settings; the others are greyed out.
+        statusLine.action = reasons.contains(.battery) ? #selector(showSettings) : nil
+    }
+
+    /// While the snow is off there's nothing for a helper to clear, or for Clear Snow to clear visibly.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(sendHelpers) || item.action == #selector(clearSnow) { return settings.snowOn }
+        return true
     }
     
     /// With permission: a plain on/off switch. Without: ask for permission.
@@ -341,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             w.contentView = SnowView(world: world, frame: NSRect(origin: .zero, size: f.size), origin: origin,
                                      scale: screen.backingScaleFactor)
-            w.orderFrontRegardless()
+            if runState != .off { w.orderFrontRegardless() }
             overlays.append(w)
         }
         world.desktop = desktop
@@ -359,6 +430,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             link.isPaused = paused
             link.add(to: .main, forMode: .common)
             displayLink = link
+        }
+        // Paused, the new views would stay empty until the snow resumes: draw what's there once.
+        if runState == .paused {
+            for w in overlays { (w.contentView as? SnowView)?.render() }
         }
     }
 

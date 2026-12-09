@@ -23,24 +23,28 @@ A menu-bar app (❄︎) that makes it snow over your desktop. Snow falls over ev
   - a reindeer that kicks the snow aside as it trots across
   - a snowman builder who rolls the snow into a ball and leaves a snowman behind. A screen keeps up to two snowmen. They stay until you clear the snow, and they slowly melt in the thaw.
 - **Thaw:** during the day, icicles drip and get shorter, and snowmen slowly melt. The snow on window tops, the Dock and the ground stays. Optionally, it snows less by day and more at night.
-- **Battery-friendly:** the animation pauses while the screens sleep, the Mac is locked, you switch to another user, or Low Power Mode is on, and optionally whenever the Mac runs on battery.
+- **Off switch:** turn the snow off from the menu (or Option-click ❄︎) and back on with one click, without quitting. While it's off the snow is hidden, Snowfall uses no CPU, and ❄︎ is dimmed.
+- **Battery-friendly:** the animation pauses while the screens sleep, the Mac is locked, you switch to another user, or Low Power Mode is on, and optionally whenever the Mac runs on battery. The snow that's already there stays visible, and the ❄︎ menu says why it's paused.
 
 ### Menu
 
 | Item | What it does |
 |---|---|
-| Clear Snow | Removes all the snow at once |
-| Send a Helper | Sends one of the checked helpers to clear the bottom of every screen now. Shows "Send the Elf" when the elf is the only helper (or none are checked) |
+| Turn Snow Off / Turn Snow On (⌘S while the menu is open) | Hides the snow and stops all animation and polling, or brings it back. The snow comes back as you left it; snow on windows that moved meanwhile falls off. ❄︎ is dimmed while it's off, and the choice is kept across launches. **Option-click ❄︎** does the same without opening the menu |
+| Paused: … | Shown only while the snow is paused, with the reasons: on battery power, Low Power Mode, screen locked, screens asleep or switched to another user. On battery power, it opens Settings, where you can turn off Pause on battery power |
+| Clear Snow | Removes all the snow at once. Unavailable while the snow is off |
+| Send a Helper | Sends one of the checked helpers to clear the bottom of every screen now. Shows "Send the Elf" when the elf is the only helper (or none are checked). Unavailable while the snow is off |
 | Snow on Dock & Desktop Icons | Turns snow on the Dock and desktop icons on or off. Needs the Accessibility permission |
 | Settings… (⌘,) | Opens the Settings window |
 | Quit Snowfall | Quits Snowfall |
 
 ### Settings
 
-Changes take effect right away and are kept across launches. **Restore Defaults** puts everything back.
+Changes take effect right away and are kept across launches. **Restore Defaults** puts everything back, except the Snow switch and Launch at login.
 
 | Setting | Default | What it does |
 |---|---|---|
+| Snow | On | The same switch as Turn Snow Off / On in the menu |
 | Amount | Normal | Light, Normal, Heavy or Blizzard: 0.4×, 1×, 2× or 3.5× the usual number of flakes. The density still follows your screens' area, and the total is capped at 2000 flakes. When you change it, flakes come in or leave gradually |
 | Shake snow off a window when it comes to the front | On | When off, bringing a window to the front leaves its snow where it is. Moving, resizing, closing, minimising and hiding still drop it |
 | Ice and icicles | On | When off, no ice or icicles form, and any that are there go |
@@ -80,7 +84,7 @@ Requires **Xcode 27**. The project uses Xcode 27's new project format (`Toys.xco
 
 ### Tests
 
-The `SnowfallTests` target uses Swift Testing. It covers the snow model: pile shapes and capacity, sliding and draping, catching falling snow, and which parts of a pile are hidden behind surfaces in front. It also covers the settings (defaults, clamping, storage), the snow amount, ice speed, the icicle thaw, helper picking, and the day cycle (daylight, warmth, and sunrise and sunset against published times). The model sources are compiled straight into the test bundle, so the tests don't launch the app.
+The `SnowfallTests` target uses Swift Testing. It covers the snow model: pile shapes and capacity, sliding and draping, catching falling snow, and which parts of a pile are hidden behind surfaces in front. It also covers the settings (defaults, clamping, storage), how the pause reasons combine with the off switch and how the menu explains them, the snow amount, ice speed, the icicle thaw, helper picking, and the day cycle (daylight, warmth, and sunrise and sunset against published times). The model sources are compiled straight into the test bundle, so the tests don't launch the app.
 
 ```bash
 DEVELOPER_DIR=/path/to/Xcode27.app/Contents/Developer xcodebuild -project Toys.xcodeproj -scheme SnowfallTests -destination 'platform=macOS' test
@@ -104,6 +108,7 @@ SnowfallModel/       snow model shared by the app and the tests
   Pile.swift           surfaces and their snow height maps, ice, icicles and their thaw
   FlakeDensity.swift   how many flakes for the screens' area and the snow amount
   SnowSettings.swift   the settings as plain values: defaults, clamping, storage; the helpers
+  PauseState.swift     pause reasons (off switch, sleep, lock, power) and what they add up to
   DayCycle.swift       daytime, warmth for the thaw, day/night snowfall, sunrise and sunset
 SnowfallTests/       Swift Testing tests for the model
 MyApp/               "Toys" target: still the Xcode SwiftUI template, a placeholder
@@ -118,6 +123,7 @@ Scripts/             build-snowfall.sh
 - Dock, desktop icon and widget frames come from the Accessibility API on a background queue.
 - Every surface gets a pile: a height map of snow along its top edge, one column per 3 points. Columns hidden behind something in front aren't drawn and can't catch snow.
 - Frames are driven by the display link. Piles are drawn into cached tiles that only redraw when their snow changes. Newly landed snow is batched, so a tile redraws at most 8 times a second; snow knocked off or covered by a window shows at once. Flakes, falling clumps, drops, the helpers and snowmen are pre-rendered sprites.
+- Turning the snow off is one more pause reason, and it wins over the others: while it's set, waking the screens or unlocking can't restart the snow. Paused or off, the display link and every timer (window list, Accessibility, time of day) stop; off also hides the overlay windows.
 - Settings are applied once when they change, never read per frame. The time of day is checked every 30 seconds. The thaw runs with the ice, every 2 seconds, and only touches icicles, so it rarely causes a redraw.
 
 ## Debugging
