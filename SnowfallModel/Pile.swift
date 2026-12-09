@@ -186,20 +186,50 @@ final class Pile {
         }
     }
 
+    /// Snow slides to a neighbouring column whose top is more than this much lower
+    /// where the surface underneath curves away (rounded corners, icon outlines), so
+    /// it spills off them...
+    static let surfaceSlide: CGFloat = 1.2
+    /// ...and on a flat surface, where it rests on snow: the angle of repose (2.4 pt
+    /// per 3 pt column, about 39°), so a heap stays about 2.5x as wide as it is tall,
+    /// where the snow landed.
+    static let snowSlide: CGFloat = 2.4
+    /// Snow lands in pieces of at most this much, so a big clump settles as a small
+    /// mound instead of a one-column spike.
+    static let grain: CGFloat = 1
+    /// Alternates which way snow slides when both neighbours are equally low.
+    private var tieLeft = false
+
+    /// Height difference above which snow at column j slides on to neighbour k.
+    private func slideStep(_ j: Int, _ k: Int) -> CGFloat {
+        base[j] == base[k] ? Pile.snowSlide : Pile.surfaceSlide
+    }
+
     /// Y of the snow surface at column i (y grows downward).
     func top(_ i: Int) -> CGFloat { frame.minY + base[i] - h[i] }
 
-    /// Add snow at column i. It slides toward lower neighbours, so it spills
-    /// off the curved corners and piles up naturally in the middle. Once a
+    /// Add snow at column i, in grains of at most `grain`. Each slides toward lower
+    /// neighbours, so it spills off the curved corners and heaps up where it landed
+    /// (at the angle of repose) on flat parts. Once a
     /// column is full, the extra snow creeps down over the front edge.
     /// Returns the column where a chunk should break off, if any.
     func add(at i: Int, _ amount: CGFloat) -> Int? {
+        guard amount > Pile.grain else { return addGrain(at: i, amount) }
+        let pieces = Int((amount / Pile.grain).rounded(.up))
+        var broke: Int?
+        for _ in 0..<pieces { broke = addGrain(at: i, amount / CGFloat(pieces)) ?? broke }
+        return broke
+    }
+
+    private func addGrain(at i: Int, _ amount: CGFloat) -> Int? {
         var j = i
         for _ in 0..<10 {
-            let l = j > 0 ? top(j - 1) : -.infinity
-            let r = j < h.count - 1 ? top(j + 1) : -.infinity
-            guard max(l, r) - top(j) > 1.2 else { break }
-            j = l > r ? j - 1 : j + 1
+            // How much lower each neighbour's top is (0 if it isn't a candidate).
+            let dl = j > 0 && top(j - 1) - top(j) > slideStep(j, j - 1) ? top(j - 1) - top(j) : 0
+            let dr = j < h.count - 1 && top(j + 1) - top(j) > slideStep(j, j + 1) ? top(j + 1) - top(j) : 0
+            if dl == 0 && dr == 0 { break }
+            if dl == dr { tieLeft.toggle(); j += tieLeft ? -1 : 1 }   // no drift to one side
+            else { j += dl > dr ? -1 : 1 }
         }
         if h[j] + amount <= capH[j] { h[j] += amount; return nil }
         if h[j] != capH[j] { h[j] = capH[j] }   // avoid bumping snowVersion for nothing
